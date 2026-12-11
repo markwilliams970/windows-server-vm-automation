@@ -259,7 +259,7 @@ Our own BdsDxe boot log (captured via VNC screenshot) showed a properly-ordered 
 
 **Re-research update (2026-08-14):** checked all four sources cited above, plus the wider Packer/QEMU community, for anything new. Short version: still open, still unfixed upstream, nothing to act on yet.
 
-- [hashicorp/packer#13342](https://github.com/hashicorp/packer/issues/13342) — closed 2025-03-29, but only by the 30-day stale-bot; no maintainer response or fix was ever posted. Not a resolution.
+- [hashicorp/packer#13342](https://github.com/hashicorp/packer/issues/13342) — closed 2025-03-29 by its own reporter (`loth`), two days after opening it and without explanation; the bot only locked it 30 days later (2025-04-28). No maintainer response or fix was ever posted. Not a resolution. *(Corrected 2026-12-11: this originally said a stale-bot closed it.)*
 - [hashicorp/packer#13514](https://github.com/hashicorp/packer/issues/13514) — still open. Fresh "still broken" comments as recently as 2026-05-27 (~2.5 months before this update), including one pointing to `eb4x/packer-qemu-win11` as a possible fix. Checked that repo directly: it's a Windows 11 TPM/secure-boot (`efi_firmware_code`/`vtpm`/`q35`) config example, not a fix for this boot-order/EFI-shell bug, and doesn't address Server 2025 at all.
 - [HashiCorp Discuss #76406](https://discuss.hashicorp.com/t/qemu-windows-unable-to-boot-in-uefi-mode/76406) — still accumulating "same problem" reports as recently as 2026-08-06 (8 days before this update). The `fs1:\bootmgr.efi` manual-shell workaround still fails for everyone who's tried it since. No confirmed fix in the thread.
 - `packer-plugin-qemu` releases since Finding 15 was written: v1.1.2 through v1.1.6 (latest, 2026-07-16). Checked the v1.1.5 and v1.1.6 changelogs directly — neither touches `-boot`, boot order, or EFI/El Torito handling at all. Nothing shipped that would affect this.
@@ -271,7 +271,7 @@ Also confirmed still separate from Finding 15, but now has a community-confirmed
 **Re-research update (2026-09-05):** checked both upstream issues and the plugin release history directly via `gh` for anything new since the 2026-08-14 update. Short version: still open, still unfixed, no movement at all in the intervening three weeks.
 
 - [hashicorp/packer#13514](https://github.com/hashicorp/packer/issues/13514) — still open. Latest comment is still the same one already on file (`faleais`, 2026-05-27: "still having same problem, when does Packer plan to fix this bug?"), unanswered — no newer comments exist as of this check.
-- [hashicorp/packer#13342](https://github.com/hashicorp/packer/issues/13342) — unchanged: closed 2025-03-29 by the 30-day stale-bot only, still no maintainer response ever posted.
+- [hashicorp/packer#13342](https://github.com/hashicorp/packer/issues/13342) — unchanged: closed 2025-03-29 by its own reporter, then bot-locked; still no maintainer response ever posted.
 - `packer-plugin-qemu` releases: still at v1.1.6 (2026-07-16) — no release has shipped since the last check, so nothing new to review there.
 - One new (but unverified) workaround mention turned up in #13514's history that predates the 2026-08-14 check but wasn't previously logged here: `vsford` (2025-12-03) reported working around the equivalent boot failure on Windows 11 media by building with legacy BIOS instead of UEFI, then converting to UEFI/GPT via `mbr2gpt` as a final step — sidestepping the native UEFI boot path entirely rather than fixing it. They stated explicitly they had **not** tried it themselves. This is a structural change (BIOS build + post-install conversion step), not a template tweak, and remains unverified by anyone for this exact bug — worth knowing about, not worth acting on without further evidence.
 
@@ -288,6 +288,14 @@ Also confirmed still separate from Finding 15, but now has a community-confirmed
 - Run 2, with `iis` selected: clean success, 1h11m end-to-end, `install-iis.ps1` verified `W3SVC` running and the default site returning HTTP 200 — the first-ever confirmed run of this project's Phase 3 role-provisioning against real Server 2025 media.
 
 The final diff from 2022's proven mechanism is small and fully isolated to the `"2025"` profile in `packer/locals.pkr.hcl`: an empty `boot_command` (no keystroke needed — the noprompt media skips the prompt), `qemuargs = [["-cpu", "host"]]`, and `build.sh`'s `_noprompt` ISO-patching step. Nothing about 2022's own resolved configuration changed. See `packer/locals.pkr.hcl`'s `"2025"` profile entry for the fullest inline account, including exactly why the CD-ROM-pinning detour is recorded there rather than quietly removed — so the same wrong turn isn't retried without re-deriving why.
+
+**Our upstream comment, and status check (2026-12-11).** We posted this workaround to the open upstream issue on 2026-09-05, from the `markwilliams970` GitHub account: [hashicorp/packer#13514, comment 5555085539](https://github.com/hashicorp/packer/issues/13514#issuecomment-5555085539). To re-check for replies: `gh issue view 13514 --repo hashicorp/packer --comments`.
+
+- [hashicorp/packer#13514](https://github.com/hashicorp/packer/issues/13514) — still open, labeled `bug`. Our comment is still the latest activity: no replies, no maintainer response.
+- [hashicorp/packer#13342](https://github.com/hashicorp/packer/issues/13342) — still closed and locked, no fix posted.
+- `packer-plugin-qemu` releases since the last check: v1.1.7 (2026-09-30) and v1.1.8 (2026-11-02). Going by their release notes, neither touches boot order or UEFI/El Torito handling. Neither has been tested here against this bug.
+
+The workaround above is therefore still needed for Server 2025.
 
 ---
 
