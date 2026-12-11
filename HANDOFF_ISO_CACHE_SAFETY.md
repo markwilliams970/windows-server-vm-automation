@@ -3,6 +3,10 @@
 Written 2026-12-11 from the sibling project, `../windows-auto-build-pipeline/`, against this repository at
 commit `555020f`. **Nothing in this repository has been changed except for adding this file.**
 
+**Revised 2026-12-11 after a design review.** The review raised five further findings (R1 to R5 below). All five
+were confirmed by running this repository's code. The first version of this document included a stage 1 patch.
+**That patch is withdrawn: do not apply it from the git history.** It left R1, R3, R4 and R5 open and made R2 worse.
+
 ## Summary
 
 - `build.sh` and `build-windows11.sh` treat `../iso_cache/` as "keep only the latest" and delete older media
@@ -11,26 +15,32 @@ commit `555020f`. **Nothing in this repository has been changed except for addin
   0.1.285 ISO that the sibling needs. Its default builds would have failed for all four of its OSes.
 - **The sibling is already protected.** It now reads its media from `iso_cache/pinned/`, which no code here
   touches. This work is not urgent for it.
-- **It is still worth doing for this project.** The same code can block Server 2022 builds, changes drivers
-  between builds without asking, and can report success for a file that does not exist.
-- A small patch for the first stage is below. It was tested on scratch copies with a fake upstream. **No real
-  build has been run with it.**
+- **It is still worth doing for this project.** Most importantly, the Server 2022 checksum pin is not enforced on
+  cached media (R1). The same code can also block Server 2022 builds, change drivers between builds without
+  asking, and report success for a file that does not exist.
+- This document gives requirements, a suggested design and a test script. **It does not include a patch, and the
+  suggested design has not been implemented or tested.**
 
 ## The rule both projects need
 
 1. `iso_cache/pinned/` belongs to `windows-auto-build-pipeline`. Never write, rename or delete there.
-2. Never delete or overwrite shared media as a side effect of a build.
+2. Never delete or overwrite shared media as a side effect of a build. Once published, a filename keeps its contents.
 3. Never edit an ISO in place. Download to a temporary file and rename it, as the code does today.
 4. Leave cached media world-readable (0644).
+5. An ISO is usable only when its `.sha256` and `.meta` are complete. Never report success before that.
+6. Anything that writes to the cache takes the lock described in stage 1. Locks only protect programs that use them.
 
 Rule 3 matters more now. Three files in `pinned/` (Server 2022, Server 2025, Windows 11) are **hard links** to
 the top-level files. Deleting or replacing the top-level name is harmless to the link. Editing the contents, or
 changing owner or mode, affects both names.
 
+The sibling's build scripts only read this cache, from fixed paths, so rules 5 and 6 need no change there. Files are
+added to `pinned/` by hand.
+
 ## What the current code does
 
 Observed by running this repository's own functions against throwaway files, with a fake `curl` that reports
-every product as changed. The harness is in the appendix.
+every product as changed. A test script is in the appendix.
 
 | Media | When upstream changes | Deletes the old file? |
 |---|---|---|
@@ -88,32 +98,135 @@ host only because the directory exists. Confirmed with stand-ins for `7z` and `x
 The Windows lookups use `find ... | head -n1`, which returns files in no particular order. Deleting old versions
 is what makes that safe today. **So the deletion cannot simply be removed: selection has to change with it.**
 
+## Findings from the design review
+
+### R1. The checksum pin is not enforced on cached media (high)
+
+`locals.pkr.hcl` is checked only after a fresh download. For a cached ISO, `build.sh:365` takes the checksum from the
+local `.sha256` sidecar and passes it to Packer, which overrides the pin. An ISO that is not the approved one, with a
+sidecar that matches itself, is accepted.
+
+Confirmed for Server 2022 with a matching ETag and with the network down. With a pin added for Server 2025, the
+no-prompt ISO was also derived from an unapproved stock ISO. Packer cannot catch that case, because it only sees the
+derived file.
+
+The cached Server 2022 ISO **does** match its pin today, so this is a gap in protection, not a live fault.
+
+### R2. File date is the wrong way to choose pinned media (medium)
+
+The withdrawn patch picked the newest file. With an older approved ISO and a newer unapproved one, it chose the
+unapproved one and Packer accepted it. The current `head -n1` picks one arbitrarily. Dates also change when files
+are copied or restored.
+
+### R3. Same filename, new contents: the old ISO is overwritten (medium)
+
+Downloads are stored under the vendor's filename. The Server 2022 name has no build number
+(`SERVER_EVAL_x64FRE_en-us.iso`), so a republished ISO could well reuse it. `mv` then replaces the old file,
+which breaks rule 2 even without any `rm`. Confirmed with the Windows 11 code, both as it is now and with the
+withdrawn patch. An existing file that the current user cannot read is replaced in the same way, without a warning.
+
+The sibling's hard link in `pinned/` survives this, also confirmed. **This project is the one that loses its earlier
+ISO.**
+
+Required handling when the target name already exists:
+
+| Existing file | Action |
+|---|---|
+| None | Publish the verified download |
+| Same checksum | Keep the existing file; repair its sidecars if needed |
+| Different checksum | Keep both, under distinct names |
+| Cannot be verified, for example unreadable | Stop and report it. Never overwrite |
+
+"Different checksum" could also be rejected outright. Keeping both is suggested because unpinned media can then still be
+updated. The existing file's checksum must come from its contents, not its sidecar. A checksum suffix is enough; a full
+content-addressed cache is not needed at this stage.
+
+### R4. The derived Server 2025 ISO has the same weaknesses (medium)
+
+Confirmed in `build_noprompt_iso` and `check_noprompt_iso_cache`:
+
+| Case | Result |
+|---|---|
+| New derived ISO | Mode 0600 |
+| Final `mv` fails | The script reports success for a missing file. Packer would reject it |
+| `.sha256` missing | Counted as a cache hit, then the script stops on an `awk` error, on every run until someone repairs it |
+| `.sha256` cannot be written | The build function reports success; the script then stops on an `awk` error |
+| The stock ISO changes | The fixed name `2025-noprompt.iso` means the earlier derived ISO is overwritten |
+
+### R5. An ISO and its sidecars are not published as a set (medium)
+
+| Failure after the download | Result |
+|---|---|
+| `.meta` cannot be written | Reported as success, and Packer accepts the ISO |
+| Checksum calculation fails | Reported as success with an empty checksum. Packer rejects Windows media; **nothing checks virtio-win** |
+| `.sha256` cannot be written | The script stops later, on an unrelated `awk` error |
+
+The cause is the one in finding 3: `set -e` is off inside `$(...)`. `shopt -s inherit_errexit` is not enough, because
+bash also ignores `set -e` in anything called from an `if` condition, as the cache checks are. Each critical step
+needs its own check.
+
 ## Recommended work
 
-### Stage 1: stop the damage (small, patch ready)
+### Stage 1: make the cache trustworthy
 
-| Change | Finding |
-|---|---|
-| Remove the three `rm -f` lines, so old versions are kept | Shared cache |
-| Choose the most recently downloaded Windows ISO explicitly | 6 |
-| Use the cached Windows ISO, with a notice, when it matches the pinned checksum | 1 |
-| Set 0644, then move into place, and stop if either fails | 3, 4 |
-| Create `derived/` | 5 |
+**Requirements**
 
-The only new cost is disk space, because old versions now stay until a person removes them. `pinned/` is not a
-cleanup candidate.
+| # | Requirement | Covers |
+|---|---|---|
+| 1 | When a pin exists, it decides. The same rule applies whether the ETag matches, has changed or is missing, the network is down, or several ISOs are cached | R1, 1 |
+| 2 | Packer receives the **pin** for a stock ISO, never the sidecar's value | R1 |
+| 3 | The stock Server 2025 ISO is verified by hashing its contents before anything is derived from it | R1 |
+| 4 | Pinned media is never chosen by file date | R2, 6 |
+| 5 | If the approved ISO cannot be found or downloaded, stop and say so. Never substitute another | R1, R2 |
+| 6 | Nothing published is deleted or overwritten | Shared cache, R3 |
+| 7 | One shared publish function handles every download **and** the derived ISO | R4, R5 |
+| 8 | Every critical step is checked: `mktemp`, download, checksum, `chmod`, both sidecars, the final move | 3, R5 |
+| 9 | A cache hit requires the ISO, a well-formed `.sha256` and a complete `.meta` | R4, R5 |
+| 10 | New files are 0644, and `derived/` is created when needed | 4, 5 |
 
-To leave for stage 2: if virtio-win's stable link ever moved *back* to a lower version, the check would still
-pick the highest cached one and download again on every run.
+**Choosing an ISO**
+
+1. A file named explicitly by the caller (`WIN_ISO_PATH` or `VIRTIO_ISO_PATH`, as today).
+2. If there is a pin: use sidecars to find likely matches, then hash the file to confirm. If none matches, hash the
+   remaining candidates before downloading, since a sidecar can be missing or wrong.
+3. If still not found: download, and publish only if the contents match the pin.
+4. Otherwise stop with a clear error.
+
+With a pin in place, a cached build needs no network. Hashing one of these ISOs should take seconds, not minutes.
+
+For media with no pin (Server 2025 and Windows 11 today), match the recorded ETag where upstream is checked, and
+otherwise use the newest complete file. Describe that in a comment as temporary until stage 2.
+
+**Publishing an ISO**
+
+1. Take the lock, then look in the cache again, because another run may have just finished.
+2. Download or build into a temporary file in the same directory, and calculate its checksum.
+3. If the target name already exists, follow the table in R3. When the contents differ, add part of the new file's
+   checksum to its name, for example `2022-SERVER_EVAL_x64FRE_en-us-3e4fa6d8507b.iso`.
+4. Write both sidecars to temporary files and move them into place.
+5. **Move the ISO into place last.** The lookups search for `*.iso`, so an interruption before this step leaves
+   nothing that can be mistaken for usable media.
+
+This gives a consistent set without a transaction system. Because published files never change, programs that only
+read need no lock. Writers should use `flock` on a file in the cache directory.
+
+**Derived ISO:** use the same function, and prefer the name `2025-noprompt-<start of source checksum>.iso`. The review
+was content to leave the naming to stage 2. Doing it here is simpler, because requirement 6 already rules out
+reusing one fixed name. Keep accepting the existing `2025-noprompt.iso` when its recorded source matches, to avoid a
+7.6 GB rebuild.
+
+**Cost:** disk space, because old versions stay until a person removes them. `pinned/` is not a cleanup candidate.
 
 ### Stage 2: choose versions on purpose (needs a design decision)
 
-Stage 1 does not fix finding 2. Recommended approach:
+Stage 1 does not fix finding 2. If virtio-win's stable link ever moved back to a lower version, the current check
+would also download it again on every run. Recommended approach:
 
 - **Pin the virtio-win version** next to the other pins in `locals.pkr.hcl`, with its SHA-256, and download that
   release from its versioned URL rather than through the `stable-virtio` link:
   `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso`
-- **Pin the Server 2025 and Windows 11 checksums** the same way. The values are in each `.sha256` sidecar.
+- **Pin the Server 2025 and Windows 11 checksums** the same way. The values are in each `.sha256` sidecar. The
+  Server 2025 pin can go in as soon as stage 1 is done.
 - **Make updating a deliberate step.** A normal build uses the pins and at most prints a notice that something
   newer exists. A person changes the pin, builds, tests and commits.
 
@@ -139,7 +252,8 @@ To see what is out of date, the sibling has a read-only command that covers all 
 
 | Question | Recommendation |
 |---|---|
-| Apply stage 1 as written? | Yes. It is small, and it comes before pinning the Server 2025 checksum |
+| Accept the stage 1 requirements? | Yes. Finish them before pinning the Server 2025 checksum |
+| Should a pinned build still report that upstream has changed? | Optional. Keep it as a notice that can never change which ISO is used. The sibling's `check-iso-cache` already reports it |
 | Pin virtio-win, or keep following the latest? | Pin it |
 | Which virtio-win version? | Confirm which one this project's successful builds used. 0.1.302 arrived on 2026-09-05, the day the Server 2025 builds were confirmed, but it was not checked which release they used |
 | Move this project to its own cache directory? | Not needed if the rule above is followed. It would store about 20 GB twice |
@@ -147,156 +261,119 @@ To see what is out of date, the sibling has a read-only command that covers all 
 
 ## How to verify
 
-1. Run the harness before and after the patch. It needs no network and never touches the real cache.
+1. Run the test script below before and after the work. It runs the real cache functions **and the code that calls
+   them**, then repeats Packer's checksum comparison. It needs no network and never touches the real cache.
 
-   | Scenario | Before | After stage 1 |
+   | Scenario | Today | Required |
    |---|---|---|
-   | Server 2022 changed | Error after 1 download | Uses the cached ISO, 0 downloads |
-   | Server 2025 changed | Uses the cached ISO | Same |
-   | Server 2025, sidecar missing | Old ISO deleted, new one 0600 | Old ISO kept, new one 0644 and used |
-   | virtio-win changed | Old ISO deleted, new one 0600 | Old ISO kept, new one 0644 and used |
-   | Windows 11 changed | Old ISO deleted, new one 0600 | Old ISO kept, new one 0644 and used |
-   | Final `mv` fails | Reports success for a missing file | Stops with an error, old ISO kept |
+   | Vendor changes the file, new filename | Old ISO deleted | Old ISO kept |
+   | Server 2022 approved and cached, vendor has moved on | Stops after a 5 GB download | Uses the approved ISO, 0 downloads |
+   | `derived/` missing | Stops | Works |
+   | R1: unapproved ISO cached, same ETag or network down | Used, and Packer accepts it | Never used. Downloads the approved ISO or stops |
+   | R1: the same for a pinned Server 2025 | Derives from it | Never derives from it |
+   | R2: approved and unapproved ISOs both cached | Arbitrary | Always the approved one |
+   | R3: same filename, new contents | Old ISO overwritten | Both kept |
+   | R3: existing file cannot be read | Overwritten | Stops and reports it; file untouched |
+   | R4: derived ISO cases | See the R4 table | 0644; failures stop with a clear error; a missing sidecar is repaired or rebuilt; both derived ISOs kept |
+   | R5: checksum or sidecar failure | Often reported as success | Stops with a clear error |
 
-2. `shellcheck -S warning build.sh build-windows11.sh` is clean both before and after.
-3. Run one real build each for Server 2022 and Server 2025. **This has not been done.** Windows 11 is blocked here
-   for other reasons (`WINDOWS11_UNATTENDED.md`), so the harness is the only check for that script.
-4. Confirm that `ls -li ../iso_cache/pinned/` is the same before and after.
+   The script finds the code by the markers `profile_field() {`, `WIN11_STABLE_URL=` and `SERVICES_YAML_PATH=`. If the
+   functions move to a shared file, source that file between those markers or adjust the script.
 
-## Appendix A: stage 1 patch
+2. Add cases for what does not exist yet: the approved ISO with a wrong or missing sidecar, an interrupted publish, and
+   two runs at once (one download, both succeed).
+3. Keep `shellcheck -S warning build.sh build-windows11.sh` clean, as it is now.
+4. Run one real build each for Server 2022 and Server 2025. Windows 11 is blocked here for other reasons
+   (`WINDOWS11_UNATTENDED.md`), so the script is the only check for `build-windows11.sh`.
+5. Confirm that `ls -li ../iso_cache/pinned/` is the same before and after.
 
-Save both appendices as files, from the root of this repository:
+## Appendix: test script
+
+From the root of this repository:
 
 ```bash
-sed -n '/^```diff$/,/^```$/p' HANDOFF_ISO_CACHE_SAFETY.md | sed '1d;$d' > /tmp/stage1.patch
-sed -n '/^```bash harness$/,/^```$/p' HANDOFF_ISO_CACHE_SAFETY.md | sed '1d;$d' > /tmp/harness.sh
-
-bash /tmp/harness.sh .                  # current behaviour
-git apply --check /tmp/stage1.patch     # then without --check to apply it
-bash /tmp/harness.sh .                  # patched behaviour
+sed -n '/^```bash findings$/,/^```$/p' HANDOFF_ISO_CACHE_SAFETY.md | sed '1d;$d' > /tmp/findings.sh
+bash /tmp/findings.sh .
 ```
 
-```diff
---- a/build.sh
-+++ b/build.sh
-@@ -97,7 +97,7 @@
-   local version="$1" cache_dir="$2"
-   local cached_iso cached_sum_file cached_meta pinned_checksum fwlink_url headers remote_etag recorded_etag
- 
--  cached_iso="$(find "${cache_dir}" -maxdepth 1 -name "${version}-*.iso" 2>/dev/null | head -n1)"
-+  cached_iso="$(find "${cache_dir}" -maxdepth 1 -name "${version}-*.iso" -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
-   [[ -n "${cached_iso}" ]] || return 1
- 
-   cached_sum_file="${cached_iso}.sha256"
-@@ -131,6 +131,12 @@
-     return 0
-   fi
- 
-+  if [[ "$(awk '{print $1}' "${cached_sum_file}")" == "${pinned_checksum}" ]]; then
-+    log "NOTICE: Microsoft now publishes a different Windows ${version} ISO. Using the cached one, which matches the checksum pinned in locals.pkr.hcl"
-+    echo "${cached_iso}"
-+    return 0
-+  fi
-+
-   log "Published Windows ${version} ISO has changed since it was cached (ETag differs) — cache is stale"
-   return 1
- }
-@@ -162,8 +168,8 @@
-     fail "Downloaded Windows ${version} ISO checksum (${actual_sum}) does not match the pinned checksum in locals.pkr.hcl (${pinned_checksum}). Refusing to use a file that doesn't match the known-good value — if Microsoft has legitimately republished this ISO, verify independently and update locals.pkr.hcl's iso_checksum before retrying."
-   fi
- 
--  rm -f "${cache_dir}/${version}"-*.iso "${cache_dir}/${version}"-*.iso.sha256 "${cache_dir}/${version}"-*.iso.meta
--  mv "${tmp}" "${dest}"
-+  # Keep superseded media: this directory is shared, and other versions may be pinned.
-+  chmod 0644 "${tmp}" && mv -f "${tmp}" "${dest}" || { rm -f "${tmp}"; fail "Could not move the download into place at ${dest}"; }
-   echo "${actual_sum}  $(basename "${dest}")" > "${dest}.sha256"
-   {
-     echo "source_url=${fwlink_url}"
-@@ -338,8 +344,8 @@
-   curl -fL --max-time 1800 -o "${tmp}" "${VIRTIO_STABLE_URL}" || { rm -f "${tmp}"; fail "Failed to download virtio-win ISO from ${VIRTIO_STABLE_URL}"; }
- 
-   actual_sum="$(sha256sum "${tmp}" | awk '{print $1}')"
--  rm -f "${cache_dir}"/virtio-win-*.iso "${cache_dir}"/virtio-win-*.iso.sha256 "${cache_dir}"/virtio-win-*.iso.meta
--  mv "${tmp}" "${dest}"
-+  # Keep superseded media: this directory is shared, and other versions may be pinned.
-+  chmod 0644 "${tmp}" && mv -f "${tmp}" "${dest}" || { rm -f "${tmp}"; fail "Could not move the download into place at ${dest}"; }
-   echo "${actual_sum}  $(basename "${dest}")" > "${dest}.sha256"
-   {
-     echo "source_url=${VIRTIO_STABLE_URL}"
-@@ -366,6 +372,7 @@
- 
-   if [[ "${WINDOWS_VERSION}" == "2025" ]]; then
-     NOPROMPT_CACHE_DIR="${ISO_CACHE_DIR}/${NOPROMPT_CACHE_DIR_NAME}"
-+    mkdir -p "${NOPROMPT_CACHE_DIR}"
-     STOCK_ISO_CHECKSUM="${WIN_ISO_CHECKSUM#sha256:}"
-     log "Windows Server 2025: preparing _noprompt-patched install media (Finding 15)"
-     if ! NOPROMPT_ISO_PATH="$(check_noprompt_iso_cache "${STOCK_ISO_CHECKSUM}" "${NOPROMPT_CACHE_DIR}")"; then
---- a/build-windows11.sh
-+++ b/build-windows11.sh
-@@ -45,7 +45,7 @@
-   local cache_dir="$1"
-   local cached_iso cached_sum_file cached_meta headers remote_etag recorded_etag
- 
--  cached_iso="$(find "${cache_dir}" -maxdepth 1 -name "win11ent-*.iso" 2>/dev/null | head -n1)"
-+  cached_iso="$(find "${cache_dir}" -maxdepth 1 -name "win11ent-*.iso" -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
-   [[ -n "${cached_iso}" ]] || return 1
- 
-   cached_sum_file="${cached_iso}.sha256"
-@@ -94,8 +94,8 @@
-   curl -fL --max-time 3600 -o "${tmp}" "${WIN11_STABLE_URL}" || { rm -f "${tmp}"; fail "Failed to download Windows 11 ISO"; }
- 
-   actual_sum="$(sha256sum "${tmp}" | awk '{print $1}')"
--  rm -f "${cache_dir}"/win11ent-*.iso "${cache_dir}"/win11ent-*.iso.sha256 "${cache_dir}"/win11ent-*.iso.meta
--  mv "${tmp}" "${dest}"
-+  # Keep superseded media: this directory is shared, and other versions may be pinned.
-+  chmod 0644 "${tmp}" && mv -f "${tmp}" "${dest}" || { rm -f "${tmp}"; fail "Could not move the download into place at ${dest}"; }
-   echo "${actual_sum}  $(basename "${dest}")" > "${dest}.sha256"
-   {
-     echo "source_url=${WIN11_STABLE_URL}"
-```
-
-## Appendix B: test harness
-
-```bash harness
+```bash findings
 #!/usr/bin/env bash
-# Runs the repo's real cache functions against throwaway files and a fake curl.
-# Usage: bash harness.sh <repo-dir>      Touches nothing outside its own temp directory.
+# Runs build.sh / build-windows11.sh's real cache functions AND the code that calls them,
+# against throwaway files, fake pins and a fake upstream. Usage: bash findings.sh <repo-dir>
+# Needs no network and writes only inside its own temp directory.
 set -uo pipefail
-REPO="$(realpath "${1:?repo dir}")"; T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT; C="$T/cache"; mkdir "$T/bin"
-sed -n '/^profile_field() {/,/^# WIN_ISO_PATH\/WIN_ISO_CHECKSUM, if/p' "$REPO/build.sh" > "$T/server.sh"
-sed -n '/^WIN11_STABLE_URL=/,/^log "Checking Windows 11/p' "$REPO/build-windows11.sh" | sed '$d' > "$T/win11.sh"
+REPO="$(realpath "${1:?repo dir}")"; T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+C="$T/cache"; mkdir -p "$T/bin" "$T/packer"
+sed -n '/^profile_field() {/,/^SERVICES_YAML_PATH=/p' "$REPO/build.sh" | sed '$d' > "$T/server.sh"
+sed -n '/^WIN11_STABLE_URL=/,/^SERVICES_YAML_PATH=/p' "$REPO/build-windows11.sh" | sed '$d' > "$T/win11.sh"
 cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
-# Fake upstream on which every product has just changed.
-url="${*: -1}"; out=""; prev=""
-for a in "$@"; do [[ "$prev" == -o ]] && out="$a"; prev="$a"; done
-if [[ -z "$out" ]]; then
-  [[ "$url" == *fedora* ]] && printf 'Location: http://x/virtio-win-0.1.999.iso\r\n' \
-    || printf 'ETag: "NEW"\r\nContent-Disposition: attachment; filename=99999.NEW.iso\r\n'
-else echo GET >> "$CURL_LOG"; echo "new bytes" > "$out"; fi
+# UP_ETAG empty = network down. A download returns UP_BODY, offered under the name UP_NAME.
+out=""; prev=""; for a in "$@"; do [[ "$prev" == -o ]] && out="$a"; prev="$a"; done
+[[ -n "$UP_ETAG" ]] || exit 6
+if [[ -n "$out" ]]; then echo "$UP_BODY" > "$out"; echo GET >> "$CURL_LOG"; exit; fi
+if [[ "$*" == *fedora* ]]; then printf 'Location: http://x/virtio-win-%s.iso\r\n' "$UP_VIRTIO"
+else printf 'ETag: "%s"\r\nContent-Disposition: attachment; filename=%s\r\n' "$UP_ETAG" "$UP_NAME"; fi
 EOF
-chmod +x "$T/bin/curl"; export CURL_LOG="$T/log"
-PIN2022="$(grep -oE 'sha256:[0-9a-f]{64}' "$REPO/packer/locals.pkr.hcl" | head -n1 | cut -d: -f2)"
-scenario() { # name, functions file, command, optional setup
-  rm -rf "$C"; mkdir -p "$C/pinned"; : > "$CURL_LOG"
-  for f in 2019-x.iso 2022-x.iso 2025-x.iso virtio-win-0.1.302.iso win11ent-x.iso; do
-    echo "old $f" > "$C/$f"; ln "$C/$f" "$C/pinned/$f"
-    (cd "$C" && sha256sum "$f" > "$f.sha256"); printf 'etag=OLD\nresolved_name=%s\n' "$f" > "$C/$f.meta"
-  done
-  echo "$PIN2022  2022-x.iso" > "$C/2022-x.iso.sha256"   # as if it were the real pinned ISO
-  eval "${4:-}"
-  echo "## $1"
-  ( set -euo pipefail; PATH="$T/bin:$PATH"; PACKER_DIR="$REPO/packer"
+cat > "$T/bin/7z" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do [[ "$a" == -o* ]] && o="${a#-o}"; done
+mkdir -p "$o/efi/microsoft/boot" "$o/boot"; : > "$o/boot/etfsboot.com"
+for f in efisys.bin efisys_noprompt.bin cdboot.efi cdboot_noprompt.efi; do : > "$o/efi/microsoft/boot/$f"; done
+EOF
+cat > "$T/bin/xorriso" <<'EOF'
+#!/usr/bin/env bash
+while [[ "$1" != -o ]]; do shift; done; echo "derived $RANDOM" > "$2"
+EOF
+chmod +x "$T"/bin/*
+sum() { echo "$1" | sha256sum | cut -d' ' -f1; }
+put() { # path, contents, etag, [contents the sidecar describes]
+  echo "$2" > "$1"; echo "$(sum "${4:-$2}")  $(basename "$1")" > "$1.sha256"
+  printf 'etag=%s\nresolved_name=%s\n' "$3" "$(basename "$1")" > "$1.meta"; }
+reset() { # pin for 2022, pin for 2025
+  rm -rf "$C"; mkdir -p "$C/derived"; export CURL_LOG="$T/log"; : > "$CURL_LOG"
+  export UP_ETAG=E1 UP_NAME=up.iso UP_BODY=upstream UP_VIRTIO=0.1.302
+  put "$C/virtio-win-0.1.302.iso" virtio x
+  printf '"2022" = {\n iso_url = "http://ms/2022"\n iso_checksum = "%s"\n}\n"2025" = {\n iso_url = "http://ms/2025"\n iso_checksum = "%s"\n}\n' "$1" "$2" > "$T/packer/locals.pkr.hcl"; }
+go() { # functions file, windows version, [override]: run it, then do what Packer does
+  ( set -euo pipefail; PATH="$T/bin:$PATH"; PACKER_DIR="$T/packer"; REPO_ROOT="$REPO"; ISO_CACHE_DIR="$C"; WINDOWS_VERSION="$2"
+    unset WIN_ISO_PATH WIN_ISO_CHECKSUM VIRTIO_ISO_PATH
     fail() { echo "ERROR: $*" >&2; exit 1; }; log() { :; }
-    source "$T/$2"; eval "$3" ) 2>&1 | sed "s#$C/##g" | cut -c1-110
-  echo "   downloads=$(wc -l < "$CURL_LOG") pinned=$(ls "$C/pinned" | wc -l)/5 top: $(cd "$C" && stat -c '%n(%a)' ./*.iso | sed 's#^\./##' | tr '\n' ' ')"
-}
-S22='p=$(check_windows_iso_cache 2022 "$C") || p=$(download_windows_iso 2022 "$C") && echo "uses $p"'
-S25="${S22//2022/2025}"
-scenario "Server 2022 changed upstream" server.sh "$S22"
-scenario "Server 2025 changed upstream" server.sh "$S25"
-scenario "Server 2025, sidecar missing" server.sh "$S25" 'rm "$C/2025-x.iso.meta"'
-scenario "virtio-win changed upstream"  server.sh 'p=$(check_virtio_iso_cache "$C") || p=$(download_virtio_iso "$C") && echo "uses $p"'
-scenario "Windows 11 changed upstream"  win11.sh  'p=$(check_win11_iso_cache "$C") || p=$(download_win11_iso "$C") && echo "uses $p"'
-scenario "virtio-win, final mv fails"   server.sh 'mv() { return 1; }; p=$(download_virtio_iso "$C") && { echo "reports success: $p"; [[ -f "$p" ]] || echo "but that file does not exist"; }'
+    eval "${3:-}"; source "$T/$1"
+    p="${WIN11_ISO_PATH:-${WIN_ISO_PATH:-}}"; s="${WIN11_ISO_CHECKSUM:-${WIN_ISO_CHECKSUM:-}}"
+    [[ -f "$p" ]] && got="sha256:$(sha256sum "$p" | cut -d' ' -f1)" || got="no such file"
+    [[ "$s" == "$got" ]] && v=accepts || v=REJECTS
+    echo "script: success | uses: $(basename "$p") ($(cat "$p" 2>/dev/null)) | Packer $v it"
+  ) 2>&1 | sed "s#$C/##g; s#$T/##g" | cut -c1-170 | sed 's/^/    /'; echo "    downloads: $(wc -l < "$CURL_LOG")"; }
+A="sha256:$(sum approved)"
+
+echo "BASELINE: vendor changes the file, new filename. Is the old ISO kept?"
+echo "  Windows 11"; reset "$A" none; put "$C/win11ent-x.iso" old E1; UP_ETAG=E2; go win11.sh -; echo "    files: $(cd "$C" && echo win11ent*.iso)"
+echo "  virtio-win"; reset "$A" none; put "$C/2022-x.iso" approved E1; UP_VIRTIO=0.1.999; go server.sh 2022; echo "    files: $(cd "$C" && echo virtio*.iso) | newest mode: $(stat -c %a "$C/virtio-win-0.1.999.iso")"
+echo "  Server 2022, approved ISO cached, vendor has moved on"; reset "$A" none; put "$C/2022-x.iso" approved E1; UP_ETAG=E2; go server.sh 2022
+echo "  Server 2025, derived/ does not exist"; reset "$A" none; put "$C/2025-x.iso" stock E1; rmdir "$C/derived"; go server.sh 2025
+echo "FINDING 1: 2022 pin is 'approved'; the cache holds 'other' with its own valid sidecar"
+for case in "same ETag:E1" "network down:" "changed ETag:E2"; do
+  reset "$A" none; put "$C/2022-x.iso" other E1; UP_ETAG="${case#*:}"; echo "  ${case%%:*}"; go server.sh 2022; done
+echo "  2025 with a pin set, same ETag (stock ISO is then used to derive)"
+reset "$A" "$A"; put "$C/2025-x.iso" other E1; go server.sh 2025
+echo "FINDING 2: approved ISO (older) and another ISO (newer) both cached, same ETag"
+reset "$A" none; put "$C/2022-b.iso" other E1; put "$C/2022-a.iso" approved E1; touch -d 2026-09-05 "$C/2022-a.iso"; touch -d 2026-12-11 "$C/2022-b.iso"; go server.sh 2022
+echo "FINDING 3: new contents published under the same filename"
+reset "$A" none; put "$C/win11ent-x.iso" old E1; mkdir "$C/pinned"; ln "$C/win11ent-x.iso" "$C/pinned/"; UP_ETAG=E2 UP_NAME=x.iso; go win11.sh -
+echo "    files: $(cd "$C" && echo win11ent*.iso) | hard link in pinned/ holds: $(cat "$C/pinned/win11ent-x.iso")"
+echo "  the existing file cannot be read"
+reset "$A" none; put "$C/win11ent-x.iso" old E1; chmod 000 "$C/win11ent-x.iso"; UP_ETAG=E2 UP_NAME=x.iso; go win11.sh -
+echo "    existing file: $([[ -r "$C/win11ent-x.iso" ]] && echo replaced || echo untouched)"
+echo "FINDING 4: derived Server 2025 ISO"
+D25='reset "$A" none; put "$C/2025-x.iso" stock E1'
+eval "$D25"; echo "  mode of a new derived ISO"; go server.sh 2025; echo "    mode: $(stat -c %a "$C"/derived/*.iso)"
+echo "  checksum sidecar missing"; rm "$C"/derived/*.sha256; go server.sh 2025
+echo "  final mv fails"; eval "$D25"; go server.sh 2025 'mv() { return 1; }'
+echo "  sidecar write fails"; eval "$D25"; mkdir "$C/derived/2025-noprompt.iso.sha256"; go server.sh 2025
+echo "  stock ISO changes: is the earlier derived ISO kept?"; eval "$D25"; go server.sh 2025; put "$C/2025-x.iso" stock2 E1; go server.sh 2025; echo "    derived files: $(cd "$C/derived" && ls ./*.iso | wc -l)"
+echo "FINDING 5: publication of the ISO and its sidecars"
+echo "  Windows 11, .meta cannot be written"; reset "$A" none; mkdir "$C/win11ent-up.iso.meta"; go win11.sh -
+echo "  Windows 11, checksum computation fails"; reset "$A" none; go win11.sh - 'sha256sum() { return 1; }'
+echo "  Windows 11, .sha256 cannot be written"; reset "$A" none; mkdir "$C/win11ent-up.iso.sha256"; go win11.sh -
 ```
